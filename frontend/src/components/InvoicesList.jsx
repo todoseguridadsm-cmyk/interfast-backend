@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import axios from 'axios';
-import { FileText, CheckCircle, Clock, AlertCircle, MessageCircle, Play, Download, Trash2, Landmark, RotateCcw, CreditCard, UserCheck, Search, X, User } from 'lucide-react';
+import { FileText, CheckCircle, Clock, AlertCircle, MessageCircle, Play, Download, Trash2, Landmark, RotateCcw, CreditCard, UserCheck, Search, X, User, XCircle } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import * as XLSX from 'xlsx';
@@ -8,6 +8,7 @@ import * as XLSX from 'xlsx';
 export default function InvoicesList() {
   const [invoices, setInvoices] = useState([]);
   const [massStatus, setMassStatus] = useState(null);
+  const [isMassSending, setIsMassSending] = useState(false);
   const [loading, setLoading] = useState(false);
   const [selectedInvoices, setSelectedInvoices] = useState([]);
   const [paymentFilter, setPaymentFilter] = useState('ALL');
@@ -102,6 +103,40 @@ export default function InvoicesList() {
 
   useEffect(() => {
     fetchInvoices();
+
+    // Comprobar si hay una difusión activa en curso
+    const checkActiveMassSend = async () => {
+      try {
+        const statusRes = await axios.get('https://interfast-backend-95ww.onrender.com/api/invoices/mass-reminder/status');
+        if (statusRes.data && statusRes.data.isSending) {
+          setIsMassSending(true);
+          setMassStatus(`Difusión en progreso: ${statusRes.data.sent} de ${statusRes.data.total} enviados...`);
+          
+          const pollInterval = setInterval(async () => {
+            try {
+              const res = await axios.get('https://interfast-backend-95ww.onrender.com/api/invoices/mass-reminder/status');
+              if (res.data && res.data.isSending) {
+                setIsMassSending(true);
+                setMassStatus(`Difusión en progreso: ${res.data.sent} de ${res.data.total} enviados...`);
+              } else {
+                clearInterval(pollInterval);
+                setIsMassSending(false);
+                await fetchInvoices();
+                if (res.data && res.data.total > 0) {
+                  setMassStatus(`✅ Difusión finalizada: ${res.data.sent}/${res.data.total} notificados.`);
+                }
+                setTimeout(() => setMassStatus(null), 8000);
+              }
+            } catch (err) {
+              console.error("Error sondeando estado:", err);
+            }
+          }, 3500);
+        }
+      } catch (err) {
+        console.error("Error verificando difusión activa:", err);
+      }
+    };
+    checkActiveMassSend();
   }, []);
 
   const handleGenerate = async () => {
@@ -197,18 +232,34 @@ export default function InvoicesList() {
     setLoading(false);
   };
 
+  const handleCancelMassSend = async () => {
+    if (!window.confirm('¿Estás seguro de que deseas detener el envío masivo actual de inmediato?')) return;
+    try {
+      await axios.post('https://interfast-backend-95ww.onrender.com/api/invoices/cancel-mass-send');
+      setIsMassSending(false);
+      setMassStatus('🛑 Envío masivo detenido por el usuario.');
+      await fetchInvoices();
+      setTimeout(() => setMassStatus(null), 6000);
+    } catch (err) {
+      console.error('Error cancelando envío masivo:', err);
+      alert('Error al cancelar envío: ' + (err.response?.data?.error || err.message));
+    }
+  };
+
   const startMassReminder = async (isSelective = false) => {
-    const idsToSend = isSelective ? selectedInvoices : [];
-    const count = isSelective ? idsToSend.length : invoices.filter(i => i.status === 'PENDING').length;
+    const idsToSend = isSelective 
+      ? selectedInvoices 
+      : invoices.filter(i => i.status === 'PENDING').map(i => i.id);
+    const count = idsToSend.length;
     
     if (count === 0) {
-      alert('No hay facturas pendientes para notificar.');
+      alert('No hay facturas pendientes seleccionadas para notificar.');
       return;
     }
 
     const msg = isSelective 
       ? `¿Enviar detalle de deuda y links de pago a los ${count} clientes seleccionados?`
-      : `¿Confirmar notificación masiva de DEUDA a TODOS los clientes con facturas pendientes? (Se enviará en segundo plano)`;
+      : `¿Confirmar notificación masiva de DEUDA a TODOS los clientes (${count} facturas pendientes)? (Se enviará progresivamente)`;
 
     if(!window.confirm(msg)) return;
     
@@ -218,6 +269,7 @@ export default function InvoicesList() {
         invoiceIds: idsToSend
       });
       setSelectedInvoices([]);
+      setIsMassSending(true);
       setMassStatus(`Iniciando envío a ${count} facturas...`);
 
       // Mecanismo de sondeo (polling) sin bloquear la navegación
@@ -225,11 +277,15 @@ export default function InvoicesList() {
         try {
           const statusRes = await axios.get('https://interfast-backend-95ww.onrender.com/api/invoices/mass-reminder/status');
           if (statusRes.data && statusRes.data.isSending) {
+            setIsMassSending(true);
             setMassStatus(`Difusión en progreso: ${statusRes.data.sent} de ${statusRes.data.total} enviados...`);
-          } else if (statusRes.data && !statusRes.data.isSending && statusRes.data.total > 0) {
+          } else if (statusRes.data && !statusRes.data.isSending) {
             clearInterval(pollInterval);
+            setIsMassSending(false);
             await fetchInvoices(); // Refresca las filas a 'Notificado V1'
-            setMassStatus(`✅ Difusión completada: ${statusRes.data.sent}/${statusRes.data.total} notificados.`);
+            if (statusRes.data.total > 0) {
+              setMassStatus(`✅ Difusión completada: ${statusRes.data.sent}/${statusRes.data.total} notificados.`);
+            }
             setTimeout(() => setMassStatus(null), 8000); // Ocultar toast después de 8 segundos
           }
         } catch (e) {
@@ -239,14 +295,17 @@ export default function InvoicesList() {
 
     } catch(err) {
       console.error(err);
+      setIsMassSending(false);
       alert('Error en el envío masivo: ' + (err.response?.data?.error || err.message));
     }
     setLoading(false);
   };
 
   const startMassiveWarning = async (isSelective = false) => {
-    const idsToSend = isSelective ? selectedInvoices : [];
-    const count = isSelective ? idsToSend.length : invoices.filter(i => i.status === 'PENDING').length;
+    const idsToSend = isSelective 
+      ? selectedInvoices 
+      : invoices.filter(i => i.status === 'PENDING').map(i => i.id);
+    const count = idsToSend.length;
     
     if (count === 0) {
       alert('No hay facturas pendientes seleccionadas para advertir.');
@@ -254,8 +313,8 @@ export default function InvoicesList() {
     }
 
     const msg = isSelective 
-      ? `⚠️ ¿Confirmar AVISO DE CORTE a los ${count} clientes seleccionados mediante el Robot? (Se enviará con demoras de 6 segundos entre cada uno)`
-      : `⚠️ ¿Confirmar AVISO DE CORTE masivo a TODOS los deudores conectados? (Esto tomará tiempo para no ser bloqueado por WhatsApp)`;
+      ? `⚠️ ¿Confirmar AVISO DE CORTE a los ${count} clientes seleccionados mediante el Robot? (Se enviará progresivamente)`
+      : `⚠️ ¿Confirmar AVISO DE CORTE masivo a TODOS los deudores (${count} clientes)? (Se enviará progresivamente)`;
 
     if(!window.confirm(msg)) return;
     
@@ -264,10 +323,32 @@ export default function InvoicesList() {
       const res = await axios.post('https://interfast-backend-95ww.onrender.com/api/invoices/mass-warning', {
         invoiceIds: idsToSend
       });
-      alert(res.data.message);
       setSelectedInvoices([]);
+      setIsMassSending(true);
+      setMassStatus(`Iniciando avisos de corte a ${count} facturas...`);
+
+      const pollInterval = setInterval(async () => {
+        try {
+          const statusRes = await axios.get('https://interfast-backend-95ww.onrender.com/api/invoices/mass-reminder/status');
+          if (statusRes.data && statusRes.data.isSending) {
+            setIsMassSending(true);
+            setMassStatus(`Avisos de corte en progreso: ${statusRes.data.sent} de ${statusRes.data.total} advertidos...`);
+          } else if (statusRes.data && !statusRes.data.isSending) {
+            clearInterval(pollInterval);
+            setIsMassSending(false);
+            await fetchInvoices();
+            if (statusRes.data.total > 0) {
+              setMassStatus(`✅ Avisos de corte completados: ${statusRes.data.sent}/${statusRes.data.total} clientes advertidos.`);
+            }
+            setTimeout(() => setMassStatus(null), 8000);
+          }
+        } catch (e) {
+          console.error("Error sondeando estado:", e);
+        }
+      }, 3500);
     } catch(err) {
       console.error(err);
+      setIsMassSending(false);
       alert('Error en el robot: ' + (err.response?.data?.error || err.message));
     }
     setLoading(false);
@@ -714,9 +795,19 @@ const getInvoiceActiveVencimiento = (inv, checkDate = new Date()) => {
   return (
     <div className="space-y-6 relative">
       {massStatus && (
-        <div className="fixed top-4 right-4 bg-emerald-600 text-white px-5 py-3 rounded-xl shadow-2xl z-[9999] font-bold text-sm flex items-center gap-3">
-          <MessageCircle size={18} />
-          {massStatus}
+        <div className="fixed top-4 right-4 bg-slate-900/95 backdrop-blur-md border border-slate-700 text-white px-5 py-3 rounded-xl shadow-2xl z-[9999] font-bold text-sm flex items-center gap-4 animate-in fade-in slide-in-from-top duration-200">
+          <MessageCircle size={18} className={isMassSending ? "text-emerald-400 animate-pulse" : "text-emerald-400"} />
+          <span>{massStatus}</span>
+          {isMassSending && (
+            <button
+              onClick={handleCancelMassSend}
+              className="bg-red-600 hover:bg-red-700 active:scale-95 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition-all shadow-md flex items-center gap-1.5 cursor-pointer ml-2"
+              title="Detener el proceso de envío masivo inmediatamente"
+            >
+              <XCircle size={14} />
+              Detener Envío
+            </button>
+          )}
         </div>
       )}
       <header className="flex flex-col 2xl:flex-row justify-between items-start 2xl:items-center gap-4 bg-white p-4 2xl:p-6 rounded-2xl shadow-sm border border-slate-100">

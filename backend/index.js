@@ -219,6 +219,10 @@ function setSocket(sock) { waSocketInstance = sock; global.waSocket = sock; }
 global.recentReceipts = []; // Store { phone, timestamp }
 global.recentChats = new Map(); // Store { phone, name, lastMessageTime }
 
+// Control global de envíos masivos y aborto
+let currentMassReminder = { isSending: false, total: 0, sent: 0 };
+let isMassSendCancelled = false;
+
 // Helper functions for Anti-Ban (Obfuscation and Safe Delays)
 function obfuscateMessage(message) {
   const zeroWidthChars = ['\u200B', '\u200C', '\u200D', '\uFEFF'];
@@ -432,6 +436,11 @@ async function connectToWhatsApp() {
       const shouldReconnect = lastDisconnect.error?.output?.statusCode !== DisconnectReason.loggedOut;
       console.log('📱 WhatsApp Desconectado. Razón:', lastDisconnect.error?.message, '| Reconectar:', shouldReconnect);
       waStatus = 'DISCONNECTED';
+      if (currentMassReminder.isSending) {
+        console.log('🛑 Cancelando envío masivo por desconexión de WhatsApp.');
+        isMassSendCancelled = true;
+        currentMassReminder.isSending = false;
+      }
       if (shouldReconnect) {
         setTimeout(connectToWhatsApp, 3000);
       } else {
@@ -2538,67 +2547,13 @@ app.post('/api/invoices/generate', checkPermission('FACTURACION'), async (req, r
       });
     }
 
-    // Iniciar el envío de PDFs en segundo plano para facturación masiva
-    (async () => {
-      console.log('🚀 Iniciando envío de PDFs de facturas en segundo plano...');
-      const createdInvoices = await prisma.invoice.findMany({
-        where: {
-          month: currentMonth,
-          year: currentYear,
-          status: 'PENDING',
-          clientId: { in: clients.map(c => c.id) }
-        },
-        include: { client: true }
-      });
-
-      let notifiedCount = 0;
-      for (const inv of createdInvoices) {
-        if (!inv.client || !inv.client.phone) continue;
-
-        const phone = inv.client.phone.replace(/\D/g, '');
-        if (phone.length < 8) continue;
-        const targetPhone = phone.startsWith('54') ? `${phone}@s.whatsapp.net` : `549${phone}@s.whatsapp.net`;
-
-        try {
-          const centsVal = ((inv.clientId || (inv.client && inv.client.id) || inv.id || 1) % 1000) / 100;
-          const totalWithCents = inv.priceV1 + centsVal;
-          const totalEs = totalWithCents.toLocaleString('es-AR', { minimumFractionDigits: 2 });
-
-          let messageBody = `Hola ${inv.client.name}! 👋🏻\n\nTe acercamos la factura de tu servicio de Internet para el período ${inv.month}/${inv.year}.\n\n💰 Monto a Abonar (Vencimiento 1): $${totalEs}\n👉 Alias Mercado Pago: interfastsm (respetar centavos para acreditación automática).\n\n💡 ¿Querés pagar con tarjeta (Link de Pago), sumarte al Débito Automático Mensual, o en efectivo en un rapipago o pago facil? Respondeme este mensaje pidiéndomelo.\n\nTe adjuntamos la factura en formato PDF con el detalle de los 4 vencimientos y tarifas.\n\n⚠️ Si ya realizaste tu pago o transferencia en las últimas horas, por favor desestima este mensaje.`;
-          messageBody = obfuscateMessage(messageBody);
-
-          // Generar el buffer del PDF
-          const pdfBuffer = await generateInvoicePDFBuffer(inv);
-
-          // Enviar el documento vía WhatsApp
-          if (waSocket && waStatus === 'CONNECTED') {
-            await waSocket.sendMessage(targetPhone, {
-              document: pdfBuffer,
-              mimetype: 'application/pdf',
-              fileName: `Factura_Internet_${inv.month}_${inv.year}.pdf`,
-              caption: messageBody
-            });
-            console.log(`✉️ Factura PDF enviada con éxito a ${inv.client.name} (${targetPhone}).`);
-          } else {
-            console.log(`⚠️ Robot desconectado. No se pudo enviar PDF a ${inv.client.name}.`);
-          }
-        } catch (sendErr) {
-          console.error(`❌ Error enviando factura PDF a cliente ID ${inv.clientId}:`, sendErr.message);
-        }
-
-        notifiedCount++;
-        if (notifiedCount % 40 === 0) {
-          console.log(`Pausa larga de 90 segundos después de ${notifiedCount} envíos (Anti-ban)...`);
-          await sleep(90000);
-        } else {
-          const delay = getRandomDelay(15000, 25000);
-          await sleep(delay);
-        }
-      }
-      console.log('🏁 Proceso de envío de PDFs finalizado.');
-    })().catch(err => console.error('Error en tarea en segundo plano de envío de facturas:', err));
-
-    res.json({ message: `${generatedCount} facturas nuevas generadas (Omitidas: ${skippedCount}). Los archivos PDF se están enviando vía WhatsApp en segundo plano.` });
+    res.json({
+      success: true,
+      generatedCount,
+      skippedCount,
+      updatedCount,
+      message: `${generatedCount} facturas nuevas generadas (Omitidas: ${skippedCount}).`
+    });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Error al generar facturas: ' + error.message });
@@ -2759,88 +2714,122 @@ app.delete('/api/invoices/:id', async (req, res) => {
 });
 
 app.post('/api/invoices/mass-notify', async (req, res) => {
+  if (waStatus !== 'CONNECTED') {
+    return res.status(400).json({ error: 'WhatsApp no está vinculado. Escanea el código QR primero.' });
+  }
+
+  const { invoiceIds } = req.body;
+  if (!invoiceIds || !Array.isArray(invoiceIds) || invoiceIds.length === 0) {
+    return res.status(400).json({ error: 'Se requiere un listado de facturas seleccionadas.' });
+  }
+
   try {
     const today = new Date();
-    const { invoiceIds } = req.body;
-
-    let whereClause = { status: 'PENDING' };
-    if (invoiceIds && Array.isArray(invoiceIds) && invoiceIds.length > 0) {
-      whereClause.id = { in: invoiceIds };
-    }
-
     const invoices = await prisma.invoice.findMany({
-      where: whereClause,
+      where: { id: { in: invoiceIds }, status: 'PENDING' },
       include: { client: true }
     });
 
+    if (invoices.length === 0) {
+      return res.status(400).json({ error: 'No se encontraron facturas pendientes válidas para notificar.' });
+    }
+
+    isMassSendCancelled = false;
+    currentMassReminder = { isSending: true, total: invoices.length, sent: 0 };
     res.json({ message: `El envío de notificaciones a ${invoices.length} facturas ha comenzado en segundo plano.` });
 
     (async () => {
       let notifiedCount = 0;
       for (const inv of invoices) {
-        if (!inv.client || !inv.client.phone) continue;
+        if (isMassSendCancelled || waStatus !== 'CONNECTED') {
+          console.log('🛑 Proceso mass-notify detenido (cancelado o WhatsApp desconectado).');
+          break;
+        }
 
-        const phone = inv.client.phone.replace(/\D/g, '');
+        // Idempotencia: consultar estado fresco de la factura en BD
+        const freshInv = await prisma.invoice.findUnique({
+          where: { id: inv.id },
+          include: { client: true }
+        });
+
+        if (!freshInv || freshInv.status !== 'PENDING') {
+          console.log(`[Mass-Notify] Factura ID ${inv.id} ya no está PENDING, saltando.`);
+          continue;
+        }
+
+        // Evitar duplicados si ya fue notificada en las últimas 24 horas
+        if (freshInv.notifiedAt && (Date.now() - new Date(freshInv.notifiedAt).getTime()) < 24 * 60 * 60 * 1000) {
+          console.log(`[Mass-Notify] Factura ID ${inv.id} ya fue notificada recientemente (${freshInv.notifiedAt}), saltando.`);
+          continue;
+        }
+
+        if (!freshInv.client || !freshInv.client.phone) continue;
+
+        const phone = freshInv.client.phone.replace(/\D/g, '');
         if (phone.length < 8) continue;
 
         const targetPhone = phone.startsWith('54') ? `${phone}@s.whatsapp.net` : `549${phone}@s.whatsapp.net`;
 
-        const tierStatus = getInvoiceTierStatus(inv);
+        const tierStatus = getInvoiceTierStatus(freshInv);
         const totalAmountWithFee = tierStatus.totalAmount;
         let expirationDate = tierStatus.limit1;
         if (tierStatus.activeTier === 'V2') expirationDate = tierStatus.limit2;
         else if (tierStatus.activeTier === 'V3') expirationDate = tierStatus.limit3;
         else if (tierStatus.activeTier === 'V4') {
-          const invMonth = inv.month || (inv.dueDate ? new Date(inv.dueDate).getMonth() + 1 : 1);
-          const invYear = inv.year || (inv.dueDate ? new Date(inv.dueDate).getFullYear() : 2026);
-          const day4 = (inv.dueDate4 ? new Date(inv.dueDate4).getDate() : null) || 22;
+          const invMonth = freshInv.month || (freshInv.dueDate ? new Date(freshInv.dueDate).getMonth() + 1 : 1);
+          const invYear = freshInv.year || (freshInv.dueDate ? new Date(freshInv.dueDate).getFullYear() : 2026);
+          const day4 = (freshInv.dueDate4 ? new Date(freshInv.dueDate4).getDate() : null) || 22;
           expirationDate = new Date(invYear, invMonth - 1, day4, 23, 59, 59, 999);
         }
 
         let paymentLink = '';
-        const centsValForLink = ((inv.clientId || (inv.client && inv.client.id) || inv.id || 1) % 1000) / 100;
+        const centsValForLink = ((freshInv.clientId || (freshInv.client && freshInv.client.id) || freshInv.id || 1) % 1000) / 100;
         const totalAmountWithCents = parseFloat((totalAmountWithFee + centsValForLink).toFixed(2));
         if (!process.env.MP_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN === '') {
-          paymentLink = `https://sandbox.mercadopago.com.ar/checkout/v1/redirect?pref_id=DEMO-SIMULACION-${inv.id}`;
+          paymentLink = `https://sandbox.mercadopago.com.ar/checkout/v1/redirect?pref_id=DEMO-SIMULACION-${freshInv.id}`;
         } else {
-          const preference = new Preference(clientMP);
-          const prefBody = {
-            items: [{ id: `INV-${inv.id}`, title: `Internet TK${String(inv.clientId).padStart(3, '0')}`, quantity: 1, unit_price: totalAmountWithCents }],
-            payer: { name: inv.client.name, email: inv.client.email || 'test@test.com' },
-            external_reference: inv.id.toString(),
-            notification_url: "https://interfast-backend-95ww.onrender.com/api/mercadopago/webhook"
-          };
+          try {
+            const preference = new Preference(clientMP);
+            const prefBody = {
+              items: [{ id: `INV-${freshInv.id}`, title: `Internet TK${String(freshInv.clientId).padStart(3, '0')}`, quantity: 1, unit_price: totalAmountWithCents }],
+              payer: { name: freshInv.client.name, email: freshInv.client.email || 'test@test.com' },
+              external_reference: freshInv.id.toString(),
+              notification_url: "https://interfast-backend-95ww.onrender.com/api/mercadopago/webhook"
+            };
 
-          if (expirationDate && expirationDate >= today) {
-            prefBody.expires = true;
-            prefBody.expiration_date_to = expirationDate.toISOString();
+            if (expirationDate && expirationDate >= today) {
+              prefBody.expires = true;
+              prefBody.expiration_date_to = expirationDate.toISOString();
+            }
+
+            const prefs = await preference.create({ body: prefBody });
+            paymentLink = prefs.init_point;
+          } catch (mpErr) {
+            console.error('Error generando preference MP en mass-notify:', mpErr);
           }
-
-          const prefs = await preference.create({ body: prefBody });
-          paymentLink = prefs.init_point;
         }
 
-        const dueDateStr = expirationDate ? expirationDate.toLocaleDateString('es-AR') : (inv.dueDate ? new Date(inv.dueDate).toLocaleDateString('es-AR') : `10/${String(inv.month).padStart(2, '0')}/${inv.year}`);
-        const centsVal = ((inv.clientId || (inv.client && inv.client.id) || inv.id || 1) % 1000) / 100;
+        const dueDateStr = expirationDate ? expirationDate.toLocaleDateString('es-AR') : (freshInv.dueDate ? new Date(freshInv.dueDate).toLocaleDateString('es-AR') : `10/${String(freshInv.month).padStart(2, '0')}/${freshInv.year}`);
+        const centsVal = ((freshInv.clientId || (freshInv.client && freshInv.client.id) || freshInv.id || 1) % 1000) / 100;
         const totalWithCents = totalAmountWithFee + centsVal;
         const totalEs = totalWithCents.toLocaleString('es-AR', { minimumFractionDigits: 2 });
-        const pdfUrl = `https://interfast-backend-95ww.onrender.com/api/bot/factura-pdf?invoiceId=${inv.id}`;
+        const pdfUrl = `https://interfast-backend-95ww.onrender.com/api/bot/factura-pdf?invoiceId=${freshInv.id}`;
 
         const activeV = tierStatus.activeTier;
-        const originalConCentavos = parseFloat(inv.originalAmount || inv.priceV1 || 0) + centsVal;
+        const originalConCentavos = parseFloat(freshInv.originalAmount || freshInv.priceV1 || 0) + centsVal;
 
         let pricesText = '';
         if (activeV === 'V1' || activeV === 'V2' || activeV === 'V3' || activeV === 'V4') {
           pricesText += `El total a abonar varía según el día de pago:\n`;
-          if (activeV === 'V1' && inv.priceV1) pricesText += `Venc. 1 (Hasta el día 10 inclusive): *$${(parseFloat(inv.priceV1) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
-          if ((activeV === 'V1' || activeV === 'V2') && inv.priceV2) pricesText += `Venc. 2 (Día 11 al 15): *$${(parseFloat(inv.priceV2) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
-          if ((activeV === 'V1' || activeV === 'V2' || activeV === 'V3') && inv.priceV3) pricesText += `Venc. 3 (Día 16 al 20): *$${(parseFloat(inv.priceV3) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
-          if (inv.priceV4) pricesText += `Venc. 4 (Día 21 al 31): *$${(parseFloat(inv.priceV4) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
+          if (activeV === 'V1' && freshInv.priceV1) pricesText += `Venc. 1 (Hasta el día 10 inclusive): *$${(parseFloat(freshInv.priceV1) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
+          if ((activeV === 'V1' || activeV === 'V2') && freshInv.priceV2) pricesText += `Venc. 2 (Día 11 al 15): *$${(parseFloat(freshInv.priceV2) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
+          if ((activeV === 'V1' || activeV === 'V2' || activeV === 'V3') && freshInv.priceV3) pricesText += `Venc. 3 (Día 16 al 20): *$${(parseFloat(freshInv.priceV3) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
+          if (freshInv.priceV4) pricesText += `Venc. 4 (Día 21 al 31): *$${(parseFloat(freshInv.priceV4) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
           pricesText += '\n';
         }
 
-        let message = `Hola ${inv.client.name}! 👋🏻\n\nTe acercamos el detalle de tu factura de Internet:\n` +
-          `📅 *Período:* ${String(inv.month).padStart(2, '0')}/${inv.year}\n` +
+        let message = `Hola ${freshInv.client.name}! 👋🏻\n\nTe acercamos el detalle de tu factura de Internet:\n` +
+          `📅 *Período:* ${String(freshInv.month).padStart(2, '0')}/${freshInv.year}\n` +
           `💰 *Monto Original:* $${originalConCentavos.toLocaleString('es-AR', { minimumFractionDigits: 2 })}\n\n` +
           `${pricesText}` +
           `💸 Puedes transferir al alias: *interfastsm*\n\n` +
@@ -2850,14 +2839,19 @@ app.post('/api/invoices/mass-notify', async (req, res) => {
           `¡Muchas gracias por elegirnos! 🚀`;
         message = obfuscateMessage(message);
 
-        await sendWhatsAppMessage(targetPhone, message);
+        const isSent = await sendWhatsAppMessage(targetPhone, message);
 
-        await prisma.invoice.update({
-          where: { id: inv.id },
-          data: { notifiedAt: new Date() }
-        });
+        if (isSent) {
+          await prisma.invoice.update({
+            where: { id: freshInv.id },
+            data: { notifiedAt: new Date() }
+          });
+          notifiedCount++;
+        } else {
+          console.error(`[Mass-Notify] Falló entrega a ${freshInv.client.name}, no se marcará como notificado.`);
+        }
 
-        notifiedCount++;
+        currentMassReminder.sent = notifiedCount;
 
         if (notifiedCount % 40 === 0) {
           console.log(`Pausa larga de 90 segundos después de ${notifiedCount} envíos (Anti-ban)...`);
@@ -2867,107 +2861,145 @@ app.post('/api/invoices/mass-notify', async (req, res) => {
           await sleep(delay);
         }
       }
-      console.log(`¡Proceso silencioso completado! ${notifiedCount} deudores notificados automáticamente por el Robot (WAHA).`);
-    })().catch(err => console.error("Error en mass-notify background:", err));
+      currentMassReminder.isSending = false;
+      console.log(`¡Proceso mass-notify completado! ${notifiedCount} notificados.`);
+    })().catch(err => {
+      console.error("Error en mass-notify background:", err);
+      currentMassReminder.isSending = false;
+    });
 
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: 'Error al enviar messages masivos internos' });
+    res.status(500).json({ error: 'Error al enviar mensajes masivos internos' });
   }
 });
 
 app.post('/api/invoices/mass-warning', async (req, res) => {
   if (waStatus !== 'CONNECTED') {
-    return res.status(400).json({ error: 'El Robot de WhatsApp no está conectado (Escanea el QR).' });
+    return res.status(400).json({ error: 'WhatsApp no está vinculado. Escanea el código QR primero.' });
+  }
+
+  const { invoiceIds } = req.body;
+  if (!invoiceIds || !Array.isArray(invoiceIds) || invoiceIds.length === 0) {
+    return res.status(400).json({ error: 'Se requiere un listado de facturas seleccionadas.' });
   }
 
   try {
     const today = new Date();
-    const { invoiceIds } = req.body;
-
-    let whereClause = { status: 'PENDING' };
-    if (invoiceIds && Array.isArray(invoiceIds) && invoiceIds.length > 0) {
-      whereClause.id = { in: invoiceIds };
-    }
-
     const invoices = await prisma.invoice.findMany({
-      where: whereClause,
+      where: { id: { in: invoiceIds }, status: 'PENDING' },
       include: { client: true }
     });
 
-    let notifiedCount = 0;
-    for (const inv of invoices) {
-      if (!inv.client.phone) continue;
-
-      const phone = inv.client.phone.replace(/\D/g, '');
-      if (phone.length < 8) continue;
-
-      const targetPhone = phone.startsWith('54') ? `${phone}@s.whatsapp.net` : `549${phone}@s.whatsapp.net`;
-
-      const tierStatus = getInvoiceTierStatus(inv);
-      const totalAmountWithFee = tierStatus.totalAmount;
-      let expirationDate = tierStatus.limit1;
-      if (tierStatus.activeTier === 'V2') expirationDate = tierStatus.limit2;
-      else if (tierStatus.activeTier === 'V3') expirationDate = tierStatus.limit3;
-      else if (tierStatus.activeTier === 'V4') {
-        const invMonth = inv.month || (inv.dueDate ? new Date(inv.dueDate).getMonth() + 1 : 1);
-        const invYear = inv.year || (inv.dueDate ? new Date(inv.dueDate).getFullYear() : 2026);
-        const day4 = (inv.dueDate4 ? new Date(inv.dueDate4).getDate() : null) || 22;
-        expirationDate = new Date(invYear, invMonth - 1, day4, 23, 59, 59, 999);
-      }
-
-      let paymentLink = '';
-      const centsValForLink2 = ((inv.clientId || (inv.client && inv.client.id) || inv.id || 1) % 1000) / 100;
-      const totalAmountWithCents2 = parseFloat((totalAmountWithFee + centsValForLink2).toFixed(2));
-      if (!process.env.MP_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN === '') {
-        paymentLink = `https://sandbox.mercadopago.com.ar/checkout/v1/redirect?pref_id=DEMO-SIMULACION-${inv.id}`;
-      } else {
-        const preference = new Preference(clientMP);
-        const prefBody = {
-          items: [{ id: `INV-${inv.id}`, title: `Internet TK${String(inv.clientId).padStart(3, '0')}`, quantity: 1, unit_price: totalAmountWithCents2 }],
-          payer: { name: inv.client.name, email: inv.client.email || 'test@test.com' },
-          external_reference: inv.id.toString(),
-          notification_url: "https://interfast-backend-95ww.onrender.com/api/mercadopago/webhook"
-        };
-
-        if (expirationDate && expirationDate >= today) {
-          prefBody.expires = true;
-          prefBody.expiration_date_to = expirationDate.toISOString();
-        }
-
-        const prefs = await preference.create({ body: prefBody });
-        paymentLink = prefs.init_point;
-      }
-
-      const dueDateStr = expirationDate ? expirationDate.toLocaleDateString('es-AR') : (inv.dueDate ? new Date(inv.dueDate).toLocaleDateString('es-AR') : `10/${String(inv.month).padStart(2, '0')}/${inv.year}`);
-      const centsVal = ((inv.clientId || (inv.client && inv.client.id) || inv.id || 1) % 1000) / 100;
-      const totalWithCents = totalAmountWithFee + centsVal;
-      const totalEs = totalWithCents.toLocaleString('es-AR', { minimumFractionDigits: 2 });
-      const pdfUrl = `https://interfast-backend-95ww.onrender.com/api/bot/factura-pdf?invoiceId=${inv.id}`;
-      let message = `Hola ${inv.client.name}! ⚠️\n\nTe contactamos desde administración. A la fecha no registramos el pago de tu factura de Internet:\n📅 *Período:* ${inv.month}/${inv.year}\n⏰ *Venció el:* ${dueDateStr}\n💰 *Saldo Adeudado:* *$${totalEs}*\n\nPor este motivo, te enviamos este AVISO DE CORTE.\n\n📥 *Podés descargar tu factura con los 4 vencimientos en PDF aquí:* \n${pdfUrl}\n\n🚀 *MÉTODO RECOMENDADO PARA REGULARIZAR AL INSTANTE:*\nPodés transferir al Alias Mercado Pago: *interfastsm*\n👉 *Monto exacto para imputación automática: $${totalEs}* (respeta los centavos para acreditar en segundos).\nEnvíanos la captura del comprobante por aquí para evitar la suspensión del servicio.\n\n💡 *¿Otras opciones?* Pídeme por aquí el *Link de Pago* (para tarjetas o efectivo en Rapipago/PagoFácil) o sumarte al *Débito Automático*.\n\n⚠️ *Si ya realizaste tu pago o transferencia en las últimas horas, por favor desestima este mensaje.*\n\n¡Muchas gracias!`;
-      message = obfuscateMessage(message);
-
-      const isSent = await sendWhatsAppMessage(targetPhone, message);
-      if (isSent) {
-        await prisma.invoice.update({
-          where: { id: inv.id },
-          data: { notifiedAt: new Date() } // using same notifiedAt field or we could add a new one, but this is fine.
-        });
-        notifiedCount++;
-      } else {
-        console.error(`[Aviso] Falló la entrega del corte a ${inv.client.name}, no se marcará como notificado.`);
-      }
-
-      if (notifiedCount % 40 === 0) {
-        console.log(`Pausa larga de 90 segundos después de ${notifiedCount} envíos (Anti-ban)...`);
-        await sleep(90000);
-      } else {
-        const delay = getRandomDelay(15000, 25000);
-        await sleep(delay);
-      }
+    if (invoices.length === 0) {
+      return res.status(400).json({ error: 'No se encontraron facturas pendientes válidas para avisar corte.' });
     }
 
-    res.json({ message: `¡Avisos de corte enviados! ${notifiedCount} deudores advertidos automáticamente por el Robot.` });
+    isMassSendCancelled = false;
+    currentMassReminder = { isSending: true, total: invoices.length, sent: 0 };
+    res.json({ message: `¡Avisos de corte en curso! Se enviarán progresivamente a ${invoices.length} clientes.` });
+
+    (async () => {
+      let notifiedCount = 0;
+      for (const inv of invoices) {
+        if (isMassSendCancelled || waStatus !== 'CONNECTED') {
+          console.log('🛑 Proceso mass-warning detenido (cancelado o WhatsApp desconectado).');
+          break;
+        }
+
+        // Idempotencia: consultar estado fresco de la factura en BD
+        const freshInv = await prisma.invoice.findUnique({
+          where: { id: inv.id },
+          include: { client: true }
+        });
+
+        if (!freshInv || freshInv.status !== 'PENDING') {
+          console.log(`[Mass-Warning] Factura ID ${inv.id} ya no está PENDING, saltando.`);
+          continue;
+        }
+
+        if (!freshInv.client || !freshInv.client.phone) continue;
+
+        const phone = freshInv.client.phone.replace(/\D/g, '');
+        if (phone.length < 8) continue;
+
+        const targetPhone = phone.startsWith('54') ? `${phone}@s.whatsapp.net` : `549${phone}@s.whatsapp.net`;
+
+        const tierStatus = getInvoiceTierStatus(freshInv);
+        const totalAmountWithFee = tierStatus.totalAmount;
+        let expirationDate = tierStatus.limit1;
+        if (tierStatus.activeTier === 'V2') expirationDate = tierStatus.limit2;
+        else if (tierStatus.activeTier === 'V3') expirationDate = tierStatus.limit3;
+        else if (tierStatus.activeTier === 'V4') {
+          const invMonth = freshInv.month || (freshInv.dueDate ? new Date(freshInv.dueDate).getMonth() + 1 : 1);
+          const invYear = freshInv.year || (freshInv.dueDate ? new Date(freshInv.dueDate).getFullYear() : 2026);
+          const day4 = (freshInv.dueDate4 ? new Date(freshInv.dueDate4).getDate() : null) || 22;
+          expirationDate = new Date(invYear, invMonth - 1, day4, 23, 59, 59, 999);
+        }
+
+        let paymentLink = '';
+        const centsValForLink2 = ((freshInv.clientId || (freshInv.client && freshInv.client.id) || freshInv.id || 1) % 1000) / 100;
+        const totalAmountWithCents2 = parseFloat((totalAmountWithFee + centsValForLink2).toFixed(2));
+        if (!process.env.MP_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN === '') {
+          paymentLink = `https://sandbox.mercadopago.com.ar/checkout/v1/redirect?pref_id=DEMO-SIMULACION-${freshInv.id}`;
+        } else {
+          try {
+            const preference = new Preference(clientMP);
+            const prefBody = {
+              items: [{ id: `INV-${freshInv.id}`, title: `Internet TK${String(freshInv.clientId).padStart(3, '0')}`, quantity: 1, unit_price: totalAmountWithCents2 }],
+              payer: { name: freshInv.client.name, email: freshInv.client.email || 'test@test.com' },
+              external_reference: freshInv.id.toString(),
+              notification_url: "https://interfast-backend-95ww.onrender.com/api/mercadopago/webhook"
+            };
+
+            if (expirationDate && expirationDate >= today) {
+              prefBody.expires = true;
+              prefBody.expiration_date_to = expirationDate.toISOString();
+            }
+
+            const prefs = await preference.create({ body: prefBody });
+            paymentLink = prefs.init_point;
+          } catch (mpErr) {
+            console.error('Error generando preference MP en mass-warning:', mpErr);
+          }
+        }
+
+        const dueDateStr = expirationDate ? expirationDate.toLocaleDateString('es-AR') : (freshInv.dueDate ? new Date(freshInv.dueDate).toLocaleDateString('es-AR') : `10/${String(freshInv.month).padStart(2, '0')}/${freshInv.year}`);
+        const centsVal = ((freshInv.clientId || (freshInv.client && freshInv.client.id) || freshInv.id || 1) % 1000) / 100;
+        const totalWithCents = totalAmountWithFee + centsVal;
+        const totalEs = totalWithCents.toLocaleString('es-AR', { minimumFractionDigits: 2 });
+        const pdfUrl = `https://interfast-backend-95ww.onrender.com/api/bot/factura-pdf?invoiceId=${freshInv.id}`;
+        let message = `Hola ${freshInv.client.name}! ⚠️\n\nTe contactamos desde administración. A la fecha no registramos el pago de tu factura de Internet:\n📅 *Período:* ${freshInv.month}/${freshInv.year}\n⏰ *Venció el:* ${dueDateStr}\n💰 *Saldo Adeudado:* *$${totalEs}*\n\nPor este motivo, te enviamos este AVISO DE CORTE.\n\n📥 *Podés descargar tu factura con los 4 vencimientos en PDF aquí:* \n${pdfUrl}\n\n🚀 *MÉTODO RECOMENDADO PARA REGULARIZAR AL INSTANTE:*\nPodés transferir al Alias Mercado Pago: *interfastsm*\n👉 *Monto exacto para imputación automática: $${totalEs}* (respeta los centavos para acreditar en segundos).\nEnvíanos la captura del comprobante por aquí para evitar la suspensión del servicio.\n\n💡 *¿Otras opciones?* Pídeme por aquí el *Link de Pago* (para tarjetas o efectivo en Rapipago/PagoFácil) o sumarte al *Débito Automático*.\n\n⚠️ *Si ya realizaste tu pago o transferencia en las últimas horas, por favor desestima este mensaje.*\n\n¡Muchas gracias!`;
+        message = obfuscateMessage(message);
+
+        const isSent = await sendWhatsAppMessage(targetPhone, message);
+        if (isSent) {
+          await prisma.invoice.update({
+            where: { id: freshInv.id },
+            data: { notifiedAt: new Date() }
+          });
+          notifiedCount++;
+        } else {
+          console.error(`[Aviso] Falló la entrega del corte a ${freshInv.client.name}, no se marcará como notificado.`);
+        }
+
+        currentMassReminder.sent = notifiedCount;
+
+        if (notifiedCount % 40 === 0) {
+          console.log(`Pausa larga de 90 segundos después de ${notifiedCount} envíos (Anti-ban)...`);
+          await sleep(90000);
+        } else {
+          const delay = getRandomDelay(15000, 25000);
+          await sleep(delay);
+        }
+      }
+      currentMassReminder.isSending = false;
+      console.log(`¡Proceso mass-warning completado! ${notifiedCount} advertidos.`);
+    })().catch(err => {
+      console.error("Error en mass-warning background:", err);
+      currentMassReminder.isSending = false;
+    });
+
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Error al enviar avisos de corte' });
@@ -3553,64 +3585,95 @@ app.get('/api/invoices/:id/mercadopago/debito', async (req, res) => {
   }
 });
 
-let currentMassReminder = { isSending: false, total: 0, sent: 0 };
 app.get('/api/invoices/mass-reminder/status', (req, res) => {
   res.json(currentMassReminder);
 });
 
-app.post('/api/invoices/mass-reminder', async (req, res) => {
-  try {
-    const { invoiceIds } = req.body;
-    if (!invoiceIds || !Array.isArray(invoiceIds)) {
-      return res.status(400).json({ error: 'Se requiere un array de invoiceIds' });
-    }
+app.post('/api/invoices/cancel-mass-send', authenticateToken, (req, res) => {
+  isMassSendCancelled = true;
+  currentMassReminder.isSending = false;
+  console.log('🛑 Cancelación de envío masivo solicitada.');
+  res.json({ success: true, message: 'Envío masivo cancelado exitosamente.' });
+});
 
+app.post('/api/invoices/mass-reminder', async (req, res) => {
+  if (waStatus !== 'CONNECTED') {
+    return res.status(400).json({ error: 'WhatsApp no está vinculado. Escanea el código QR primero.' });
+  }
+
+  const { invoiceIds } = req.body;
+  if (!invoiceIds || !Array.isArray(invoiceIds) || invoiceIds.length === 0) {
+    return res.status(400).json({ error: 'Se requiere un listado de facturas seleccionadas.' });
+  }
+
+  try {
     const invoices = await prisma.invoice.findMany({
       where: { id: { in: invoiceIds }, status: 'PENDING' },
       include: { client: true }
     });
 
+    if (invoices.length === 0) {
+      return res.status(400).json({ error: 'No se encontraron facturas pendientes válidas para notificar.' });
+    }
+
+    isMassSendCancelled = false;
     currentMassReminder = { isSending: true, total: invoices.length, sent: 0 };
-    res.json({ message: 'Envío masivo iniciado en segundo plano. Se enviarán mensajes progresivamente.' });
+    res.json({ message: `Envío masivo iniciado en segundo plano para ${invoices.length} facturas. Se enviarán mensajes progresivamente.` });
 
     // Proceso asincrono
     (async () => {
       let notifiedCount = 0;
       for (const invoice of invoices) {
-        if (!invoice.client || !invoice.client.phone) continue;
+        if (isMassSendCancelled || waStatus !== 'CONNECTED') {
+          console.log('🛑 Envío masivo de recordatorios detenido (cancelado o WhatsApp desconectado).');
+          break;
+        }
 
-        const phoneClean = invoice.client.phone.replace(/\D/g, '');
+        // Idempotencia: consultar estado fresco de la factura en BD
+        const freshInv = await prisma.invoice.findUnique({
+          where: { id: invoice.id },
+          include: { client: true }
+        });
+
+        if (!freshInv || freshInv.status !== 'PENDING') {
+          console.log(`[Mass-Reminder] Factura ID ${invoice.id} ya no está PENDING, saltando.`);
+          continue;
+        }
+
+        // Si ya fue notificada en las últimas 24 horas, saltar para evitar duplicados
+        if (freshInv.notifiedAt && (Date.now() - new Date(freshInv.notifiedAt).getTime()) < 24 * 60 * 60 * 1000) {
+          console.log(`[Mass-Reminder] Factura ID ${invoice.id} ya fue notificada recientemente (${freshInv.notifiedAt}), saltando para evitar duplicados.`);
+          continue;
+        }
+
+        if (!freshInv.client || !freshInv.client.phone) continue;
+
+        const phoneClean = freshInv.client.phone.replace(/\D/g, '');
         if (phoneClean.length < 8) continue;
         const targetPhone = phoneClean.startsWith('54') ? `${phoneClean}@s.whatsapp.net` : `549${phoneClean}@s.whatsapp.net`;
 
-        const tierStatus = getInvoiceTierStatus(invoice);
+        const tierStatus = getInvoiceTierStatus(freshInv);
         const activeV = tierStatus.activeTier;
         const activeAmount = tierStatus.totalAmount;
 
         const getCents999 = (cId) => (((parseInt(cId) % 999) + 1) / 100);
-        const centsVal = getCents999(invoice.clientId || (invoice.client && invoice.client.id) || invoice.id || 1);
+        const centsVal = getCents999(freshInv.clientId || (freshInv.client && freshInv.client.id) || freshInv.id || 1);
         const totalConCentavos = parseFloat(activeAmount) + centsVal;
         const totalEs = totalConCentavos.toLocaleString('es-AR', { minimumFractionDigits: 2 });
-        const originalConCentavos = parseFloat(invoice.originalAmount) + centsVal;
-
-        const formatD = (d) => {
-          if (!d) return 'N/A';
-          const dt = new Date(d);
-          return `${dt.getDate().toString().padStart(2, '0')}/${(dt.getMonth() + 1).toString().padStart(2, '0')}/${dt.getFullYear()}`;
-        };
+        const originalConCentavos = parseFloat(freshInv.originalAmount || freshInv.priceV1 || 0) + centsVal;
 
         let pricesText = '';
         if (activeV === 'V1' || activeV === 'V2' || activeV === 'V3' || activeV === 'V4') {
           pricesText += `El total a abonar varía según el día de pago:\n`;
-          if (activeV === 'V1' && invoice.priceV1) pricesText += `Venc. 1 (Hasta el día 10 inclusive): *$${(parseFloat(invoice.priceV1) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
-          if ((activeV === 'V1' || activeV === 'V2') && invoice.priceV2) pricesText += `Venc. 2 (Día 11 al 15): *$${(parseFloat(invoice.priceV2) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
-          if ((activeV === 'V1' || activeV === 'V2' || activeV === 'V3') && invoice.priceV3) pricesText += `Venc. 3 (Día 16 al 20): *$${(parseFloat(invoice.priceV3) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
-          if (invoice.priceV4) pricesText += `Venc. 4 (Día 21 al 31): *$${(parseFloat(invoice.priceV4) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
+          if (activeV === 'V1' && freshInv.priceV1) pricesText += `Venc. 1 (Hasta el día 10 inclusive): *$${(parseFloat(freshInv.priceV1) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
+          if ((activeV === 'V1' || activeV === 'V2') && freshInv.priceV2) pricesText += `Venc. 2 (Día 11 al 15): *$${(parseFloat(freshInv.priceV2) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
+          if ((activeV === 'V1' || activeV === 'V2' || activeV === 'V3') && freshInv.priceV3) pricesText += `Venc. 3 (Día 16 al 20): *$${(parseFloat(freshInv.priceV3) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
+          if (freshInv.priceV4) pricesText += `Venc. 4 (Día 21 al 31): *$${(parseFloat(freshInv.priceV4) + centsVal).toLocaleString('es-AR', { minimumFractionDigits: 2 })}*\n`;
           pricesText += '\n';
         }
 
-        let msg = `Hola ${invoice.client.name}! 👋🏻\n\nTe acercamos el detalle de tu factura de Internet:\n` +
-          `📅 *Período:* ${String(invoice.month).padStart(2, '0')}/${invoice.year}\n` +
+        let msg = `Hola ${freshInv.client.name}! 👋🏻\n\nTe acercamos el detalle de tu factura de Internet:\n` +
+          `📅 *Período:* ${String(freshInv.month).padStart(2, '0')}/${freshInv.year}\n` +
           `💰 *Monto Original:* $${originalConCentavos.toLocaleString('es-AR', { minimumFractionDigits: 2 })}\n\n` +
           `${pricesText}` +
           `💸 Puedes transferir al alias: *interfastsm*\n\n` +
@@ -3623,12 +3686,12 @@ app.post('/api/invoices/mass-reminder', async (req, res) => {
         const isSent = await sendWhatsAppMessage(targetPhone, msg);
         if (isSent) {
           await prisma.invoice.update({
-            where: { id: invoice.id },
+            where: { id: freshInv.id },
             data: { notifiedAt: new Date() }
           });
           notifiedCount++;
         } else {
-          console.error(`[Aviso] Falló la entrega masiva a ${invoice.client.name}, no se marcará como notificado.`);
+          console.error(`[Aviso] Falló la entrega masiva a ${freshInv.client.name}, no se marcará como notificado.`);
         }
         currentMassReminder.sent = notifiedCount;
         if (notifiedCount % 40 === 0) {
@@ -3640,7 +3703,11 @@ app.post('/api/invoices/mass-reminder', async (req, res) => {
         }
       }
       currentMassReminder.isSending = false;
-    })();
+      console.log(`¡Proceso mass-reminder completado! ${notifiedCount} notificados.`);
+    })().catch(err => {
+      console.error("Error en mass-reminder background:", err);
+      currentMassReminder.isSending = false;
+    });
   } catch (error) {
     console.error('Error inicio mass reminder:', error);
     if (!res.headersSent) res.status(500).json({ error: 'Error al iniciar envío masivo' });
