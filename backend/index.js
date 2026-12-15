@@ -12,7 +12,7 @@ const axios = require('axios');
 const { PrismaClient } = require('@prisma/client');
 const { MercadoPagoConfig, Preference, Payment, PreApprovalPlan } = require('mercadopago');
 const cron = require('node-cron');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } = require('@whiskeysockets/baileys');
+// Baileys v7 es ESM: se carga dinámicamente dentro de connectToWhatsApp()
 const pino = require('pino');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -371,6 +371,18 @@ async function resolveTargetJid(phone) {
 
   const lidDigits = jid.split('@')[0];
 
+  // 0. Consultar mapeo nativo LID -> PN de Baileys v7 si está disponible
+  try {
+    const sock = getSocket();
+    const nativePn = await sock?.signalRepository?.lidMapping?.getPNForLID?.(jid);
+    if (nativePn) {
+      registerLidMapping(jid, nativePn);
+      return formatArgentineJid(nativePn);
+    }
+  } catch (nativeLidErr) {
+    // Continuar con fallback en memoria/BD
+  }
+
   // 1. Buscar en mapa en memoria (contacts.upsert / messages.upsert)
   const mappedPn = global.lidToPhoneMap.get(lidDigits);
   if (mappedPn) {
@@ -509,10 +521,23 @@ setInterval(() => {
   }
 }, 60 * 60 * 1000);
 
+let isShuttingDown = false;
+let waReconnectTimer = null;
+
 async function connectToWhatsApp() {
+  if (isShuttingDown) return;
+
+  const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    DisconnectReason,
+    fetchLatestBaileysVersion,
+    Browsers
+  } = await import('@whiskeysockets/baileys');
+
   const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
   const { version, isLatest } = await fetchLatestBaileysVersion();
-  console.log(`📱 Inicializando cliente de WhatsApp (Baileys v${version.join('.')})...`);
+  console.log(`📱 Inicializando cliente de WhatsApp (Baileys v7 / WA v${version.join('.')})...`);
 
   const sock = makeWASocket({
     version,
@@ -543,18 +568,35 @@ async function connectToWhatsApp() {
     }
 
     if (connection === 'close') {
-      const shouldReconnect = lastDisconnect.error?.output?.statusCode !== DisconnectReason.loggedOut;
-      console.log('📱 WhatsApp Desconectado. Razón:', lastDisconnect.error?.message, '| Reconectar:', shouldReconnect);
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const errMsg = lastDisconnect?.error?.message || '';
+      const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+      const isConflict = statusCode === DisconnectReason.connectionReplaced || errMsg.toLowerCase().includes('conflict');
+      const shouldReconnect = !isShuttingDown && !isLoggedOut;
+
+      console.log('📱 WhatsApp Desconectado. Razón:', errMsg, '| Código:', statusCode, '| Reconectar:', shouldReconnect);
       waStatus = 'DISCONNECTED';
       if (currentMassReminder.isSending) {
         console.log('🛑 Cancelando envío masivo por desconexión de WhatsApp.');
         isMassSendCancelled = true;
         currentMassReminder.isSending = false;
       }
+
+      if (waReconnectTimer) {
+        clearTimeout(waReconnectTimer);
+        waReconnectTimer = null;
+      }
+
       if (shouldReconnect) {
-        setTimeout(connectToWhatsApp, 3000);
+        const delayMs = isConflict ? 15000 : 3000;
+        if (isConflict) {
+          console.log(`⏳ Conflicto de sesión detectado (posible redeploy). Esperando ${delayMs / 1000}s antes de reintentar...`);
+        }
+        waReconnectTimer = setTimeout(() => {
+          connectToWhatsApp().catch(err => console.log("Error reconectando Baileys:", err));
+        }, delayMs);
       } else {
-        console.log('📱 Sesión cerrada.');
+        console.log('📱 Sesión cerrada (logout o apagado del servidor).');
       }
     } else if (connection === 'open') {
       waStatus = 'CONNECTED';
@@ -593,7 +635,7 @@ async function connectToWhatsApp() {
           let rawPhone = isFromMe ? remoteJid : participant;
           let resolvedJid = rawPhone;
 
-          // Si llega como @lid, intentar resolver el número real desde campos alternativos o lidToPhoneMap
+          // Si llega como @lid, intentar resolver el número real desde campos alternativos, Baileys v7 lidMapping o lidToPhoneMap
           if (rawPhone.includes('@lid')) {
             const altPn = msg.key.remoteJidAlt || msg.key.participantAlt || msg.key.senderPn || msg.key.participantPn || msg.senderPn;
             if (altPn && !String(altPn).includes('@lid')) {
@@ -601,11 +643,21 @@ async function connectToWhatsApp() {
               rawPhone = String(altPn);
               resolvedJid = rawPhone;
             } else {
-              const lidDigits = rawPhone.split('@')[0].replace(/\D/g, '');
-              const mappedPn = global.lidToPhoneMap.get(lidDigits);
-              if (mappedPn) {
-                rawPhone = mappedPn;
-                resolvedJid = `${mappedPn}@s.whatsapp.net`;
+              let nativePn = null;
+              try {
+                nativePn = await sock.signalRepository?.lidMapping?.getPNForLID?.(rawPhone);
+              } catch (e) {}
+              if (nativePn) {
+                registerLidMapping(rawPhone, nativePn);
+                rawPhone = String(nativePn);
+                resolvedJid = rawPhone;
+              } else {
+                const lidDigits = rawPhone.split('@')[0].replace(/\D/g, '');
+                const mappedPn = global.lidToPhoneMap.get(lidDigits);
+                if (mappedPn) {
+                  rawPhone = mappedPn;
+                  resolvedJid = `${mappedPn}@s.whatsapp.net`;
+                }
               }
             }
           }
@@ -701,7 +753,36 @@ async function connectToWhatsApp() {
   setSocket(sock);
 }
 
-connectToWhatsApp().catch(err => console.log("Error FATAL Baileys:", err));
+// En Render (zero-downtime deploy), esperar 4s para dar margen al contenedor saliente a cerrar su socket
+const waStartupDelay = process.env.RENDER ? 4000 : 0;
+setTimeout(() => {
+  connectToWhatsApp().catch(err => console.log("Error FATAL Baileys:", err));
+}, waStartupDelay);
+
+function gracefulWhatsAppShutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`🛑 [${signal}] Cerrando conexión de WhatsApp limpiamente sin cerrar sesión...`);
+  if (waReconnectTimer) {
+    clearTimeout(waReconnectTimer);
+    waReconnectTimer = null;
+  }
+  const sock = getSocket();
+  if (sock) {
+    try {
+      sock.end(undefined);
+    } catch (e) {}
+  }
+  if (typeof server !== 'undefined' && server) {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000);
+  } else {
+    process.exit(0);
+  }
+}
+
+process.on('SIGTERM', () => gracefulWhatsAppShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulWhatsAppShutdown('SIGINT'));
 
 // --- CRON JOBS ---
 async function generateCutoffList(autoCutoff = false) {
