@@ -345,6 +345,107 @@ function formatArgentineJid(phone) {
   return cleaned + '@s.whatsapp.net';
 }
 
+// Mapa en memoria de LID -> teléfono real (PN) poblado por eventos de Baileys
+global.lidToPhoneMap = global.lidToPhoneMap || new Map();
+
+function isLidPhoneInput(phone) {
+  if (!phone) return false;
+  const str = String(phone).trim();
+  if (str.includes('@lid')) return true;
+  const digits = str.replace(/\D/g, '');
+  return digits.length >= 15;
+}
+
+function registerLidMapping(lidJidOrDigits, pnJidOrDigits) {
+  if (!lidJidOrDigits || !pnJidOrDigits) return;
+  const lidDigits = String(lidJidOrDigits).replace(/@.*$/, '').replace(/\D/g, '');
+  const pnDigits = String(pnJidOrDigits).replace(/@.*$/, '').replace(/\D/g, '');
+  if (lidDigits.length >= 14 && pnDigits.length >= 8 && pnDigits.length < 15) {
+    global.lidToPhoneMap.set(lidDigits, pnDigits);
+  }
+}
+
+async function resolveTargetJid(phone) {
+  const jid = formatArgentineJid(phone);
+  if (!jid.endsWith('@lid')) return jid;
+
+  const lidDigits = jid.split('@')[0];
+
+  // 1. Buscar en mapa en memoria (contacts.upsert / messages.upsert)
+  const mappedPn = global.lidToPhoneMap.get(lidDigits);
+  if (mappedPn) {
+    return formatArgentineJid(mappedPn);
+  }
+
+  // 2. Buscar si algún cliente con ese LID en phone tiene un teléfono alternativo real en phone2
+  try {
+    const clientWithLid = await prisma.client.findFirst({
+      where: {
+        OR: [
+          { phone: { contains: lidDigits } },
+          { phone2: { contains: lidDigits } }
+        ]
+      },
+      select: { id: true, name: true, phone: true, phone2: true }
+    });
+    if (clientWithLid) {
+      const candidates = [clientWithLid.phone, clientWithLid.phone2].filter(Boolean);
+      for (const cand of candidates) {
+        const digits = cand.replace(/\D/g, '');
+        if (digits.length >= 8 && digits.length < 15) {
+          return formatArgentineJid(digits);
+        }
+      }
+      // Buscar otro cliente con el mismo nombre exacto que sí tenga teléfono real
+      const altClient = await prisma.client.findFirst({
+        where: {
+          id: { not: clientWithLid.id },
+          name: { equals: clientWithLid.name, mode: 'insensitive' }
+        },
+        select: { phone: true, phone2: true }
+      });
+      if (altClient) {
+        const altCandidates = [altClient.phone, altClient.phone2].filter(Boolean);
+        for (const cand of altCandidates) {
+          const digits = cand.replace(/\D/g, '');
+          if (digits.length >= 8 && digits.length < 15) {
+            return formatArgentineJid(digits);
+          }
+        }
+      }
+    }
+  } catch (lookupErr) {
+    console.error('[LID Resolve] Error buscando teléfono real en BD:', lookupErr.message);
+  }
+
+  return jid;
+}
+
+async function verifyWhatsAppJid(socket, candidateJid) {
+  if (!socket || !candidateJid || candidateJid.endsWith('@lid')) {
+    return { exists: true, jid: candidateJid };
+  }
+  try {
+    const digits = candidateJid.split('@')[0];
+    const queries = [candidateJid];
+    if (digits.startsWith('549') && digits.length >= 12) {
+      queries.push(`54${digits.slice(3)}@s.whatsapp.net`);
+    }
+    const results = await socket.onWhatsApp(...queries);
+    if (Array.isArray(results)) {
+      const match = results.find(r => r?.exists);
+      if (match?.jid) {
+        if (match.lid) registerLidMapping(match.lid, match.jid);
+        return { exists: true, jid: match.jid };
+      }
+      return { exists: false, jid: candidateJid };
+    }
+  } catch (err) {
+    console.warn(`[onWhatsApp] No se pudo verificar ${candidateJid}:`, err.message);
+  }
+  return { exists: true, jid: candidateJid };
+}
+
 async function sendWhatsAppMessage(phone, text) {
   let success = false;
   let phoneClean = '';
@@ -353,8 +454,14 @@ async function sendWhatsAppMessage(phone, text) {
   // Priorizar el socket interno de Baileys (Sofi) y remover fallback a WAHA
   if (socket && waStatus === 'CONNECTED') {
     try {
-      const targetPhoneBaileys = formatArgentineJid(phone, '@s.whatsapp.net');
-      phoneClean = String(phone).replace(/\D/g, '');
+      let targetPhoneBaileys = await resolveTargetJid(phone);
+      const check = await verifyWhatsAppJid(socket, targetPhoneBaileys);
+      if (!check.exists) {
+        console.warn(`[WhatsApp Salida] El número ${targetPhoneBaileys} no está registrado en WhatsApp.`);
+        return false;
+      }
+      targetPhoneBaileys = check.jid;
+      phoneClean = targetPhoneBaileys.split('@')[0];
       const response = await socket.sendMessage(targetPhoneBaileys, { text: text });
       console.log(`[WhatsApp Salida] Baileys entregó el mensaje a ${targetPhoneBaileys}. Respuesta:`, !!response);
       success = true;
@@ -457,6 +564,22 @@ async function connectToWhatsApp() {
   });
 
 
+  sock.ev.on('contacts.upsert', (contacts) => {
+    for (const c of contacts || []) {
+      if (c?.lid && c?.id && c.id.includes('@s.whatsapp.net')) {
+        registerLidMapping(c.lid, c.id);
+      }
+    }
+  });
+
+  sock.ev.on('contacts.update', (contacts) => {
+    for (const c of contacts || []) {
+      if (c?.lid && c?.id && c.id.includes('@s.whatsapp.net')) {
+        registerLidMapping(c.lid, c.id);
+      }
+    }
+  });
+
   sock.ev.on('messages.upsert', async (m) => {
     try {
       if (m.type === 'notify') {
@@ -468,6 +591,25 @@ async function connectToWhatsApp() {
           const participant = msg.key.participant || msg.participant || remoteJid;
 
           let rawPhone = isFromMe ? remoteJid : participant;
+          let resolvedJid = rawPhone;
+
+          // Si llega como @lid, intentar resolver el número real desde campos alternativos o lidToPhoneMap
+          if (rawPhone.includes('@lid')) {
+            const altPn = msg.key.remoteJidAlt || msg.key.participantAlt || msg.key.senderPn || msg.key.participantPn || msg.senderPn;
+            if (altPn && !String(altPn).includes('@lid')) {
+              registerLidMapping(rawPhone, altPn);
+              rawPhone = String(altPn);
+              resolvedJid = rawPhone;
+            } else {
+              const lidDigits = rawPhone.split('@')[0].replace(/\D/g, '');
+              const mappedPn = global.lidToPhoneMap.get(lidDigits);
+              if (mappedPn) {
+                rawPhone = mappedPn;
+                resolvedJid = `${mappedPn}@s.whatsapp.net`;
+              }
+            }
+          }
+
           let cleanPhone = rawPhone.replace('@s.whatsapp.net', '').replace('@c.us', '').replace('@lid', '').replace(/\D/g, '');
           if (cleanPhone.startsWith('549')) cleanPhone = cleanPhone.substring(3);
           else if (cleanPhone.startsWith('54')) cleanPhone = cleanPhone.substring(2);
@@ -534,7 +676,7 @@ async function connectToWhatsApp() {
                   event: "message", 
                   payload: { 
                     fromMe: false, 
-                    from: remoteJid, 
+                    from: resolvedJid, 
                     body: msg.message.conversation || msg.message.extendedTextMessage?.text || text, 
                     type: "chat" 
                   } 
@@ -1439,6 +1581,10 @@ app.post('/api/clients', async (req, res) => {
   try {
     const { dni, name, businessName, email, phone, phone2, observation, address, fiscalAddress, city, province, zipCode, mainNode, nodeRefId, panelRefId, panelId, ipNumber, planId, cuit, taxCondition, status, hasRouter, hasMast, registrationDate, isVip } = req.body;
 
+    if (isLidPhoneInput(phone)) {
+      return res.status(400).json({ error: `El teléfono "${phone}" corresponde a un ID interno de WhatsApp (LID) y no es un celular válido. Ingresá el número real (ej. 2634...).` });
+    }
+
     // Buscar si hay un número/ID disponible por eliminación (huecos en la secuencia)
     const activeClients = await prisma.client.findMany({
       select: { id: true },
@@ -1576,6 +1722,10 @@ app.put('/api/clients/:id', async (req, res) => {
       planId, regularPlanId, promoEndDate, cuit, taxCondition, status, hasRouter, hasMast, 
       registrationDate, isVip 
     } = req.body;
+
+    if (isLidPhoneInput(phone)) {
+      return res.status(400).json({ error: `El teléfono "${phone}" corresponde a un ID interno de WhatsApp (LID) y no es un celular válido. Ingresá el número real (ej. 2634...).` });
+    }
 
     let parsedRegistrationDate = null;
     if (registrationDate) {
@@ -5884,6 +6034,7 @@ app.get('/api/admin/test-mp', async (req, res) => {
 });
 
 app.post('/api/bot/send-custom-message', async (req, res) => {
+  let targetPhone = '';
   try {
     const { phone, message } = req.body;
     if (!phone || !message) {
@@ -5899,17 +6050,26 @@ app.post('/api/bot/send-custom-message', async (req, res) => {
       return res.status(400).json({ error: `El Robot de WhatsApp no está conectado (estado actual: ${waStatus}).` });
     }
 
-    const targetPhone = formatArgentineJid(phoneClean);
+    targetPhone = await resolveTargetJid(phoneClean);
+    const waCheck = await verifyWhatsAppJid(socket, targetPhone);
+    if (!waCheck.exists) {
+      return res.status(400).json({
+        error: `El número ${phoneClean} no está registrado en WhatsApp. Verificá el celular en la ficha del cliente.`
+      });
+    }
+    targetPhone = waCheck.jid;
+    console.log(`[Bot Custom] Enviando WhatsApp a JID: ${targetPhone} (input: ${phoneClean})`);
     await socket.sendMessage(targetPhone, { text: message });
 
     try {
+      const resolvedDigits = targetPhone.split('@')[0];
       const client = await prisma.client.findFirst({
-        where: { phone: { contains: phoneClean.slice(-8) } },
+        where: { phone: { contains: resolvedDigits.slice(-8) } },
         select: { name: true }
       });
       await prisma.whatsAppMessage.create({
         data: {
-          phone: targetPhone.split('@')[0],
+          phone: resolvedDigits,
           name: client ? client.name : null,
           text: message,
           isFromMe: true,
@@ -5924,7 +6084,14 @@ app.post('/api/bot/send-custom-message', async (req, res) => {
     res.json({ message: 'Mensaje enviado por WhatsApp (Robot).' });
   } catch (error) {
     console.error('Error enviando custom message:', error);
-    res.status(500).json({ error: `Error al enviar WhatsApp: ${error.message || 'Error desconocido'}` });
+    const errMsg = error?.message || 'Error desconocido';
+    if (targetPhone.endsWith('@lid') && (errMsg.includes('bad-request') || error?.data === 400)) {
+      const lidDigits = targetPhone.split('@')[0];
+      return res.status(400).json({
+        error: `Este contacto está registrado con un ID interno de WhatsApp (${lidDigits}) y no tiene su número de teléfono real cargado en su ficha de cliente. Editá el cliente y cargá su celular (ej. 2634...) para enviarle el mensaje.`
+      });
+    }
+    res.status(500).json({ error: `Error al enviar WhatsApp: ${errMsg}` });
   }
 });
 
