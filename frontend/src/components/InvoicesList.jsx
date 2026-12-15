@@ -402,12 +402,29 @@ const getInvoiceActiveVencimiento = (inv, checkDate = new Date()) => {
 
 
 
-  const manualWhatsApp = (inv) => {
-    if (!inv.client.phone) {
+  const sendCustomWhatsApp = (rawPhone, confirmPrompt, message, defaultSuccessMsg = 'Mensaje enviado por WhatsApp.') => {
+    if (!rawPhone) {
       alert('Este cliente no tiene teléfono registrado.');
       return;
     }
-    const phone = inv.client.phone.replace(/\D/g, '');
+    const phone = String(rawPhone).replace(/\D/g, '');
+    if (phone.length < 8) {
+      alert(`El teléfono del cliente es inválido o está incompleto ("${rawPhone}").`);
+      return;
+    }
+    if (!window.confirm(confirmPrompt)) return;
+    axios.post('https://interfast-backend-95ww.onrender.com/api/bot/send-custom-message', {
+      phone,
+      message
+    }).then(res => alert(res.data?.message || defaultSuccessMsg))
+      .catch(err => alert(err.response?.data?.error || err.message || 'Error enviando WhatsApp'));
+  };
+
+  const manualWhatsApp = (inv) => {
+    if (!inv.client?.phone) {
+      alert('Este cliente no tiene teléfono registrado.');
+      return;
+    }
     const { activeV, activeAmount } = getInvoiceActiveVencimiento(inv);
     const centsVal = getCentsVal(inv);
     
@@ -435,41 +452,28 @@ const getInvoiceActiveVencimiento = (inv, checkDate = new Date()) => {
     const montoOriginalText = activeV === 'V1' ? `💰 *Monto Original:* $${originalConCentavos.toLocaleString('es-AR', {minimumFractionDigits:2})}\n\n` : '';
     const message = `Hola ${inv.client.name}! 👋🏻\n\nTe acercamos el detalle de tu factura de Internet:\n📅 *Período:* ${String(inv.month).padStart(2,'0')}/${inv.year}\n${montoOriginalText}${pricesText}📥 *Descargá tu factura PDF aquí:* \n${pdfUrl}\n\n🚀 *MÉTODO RECOMENDADO (Transferencia sin recargos):*\nPodés abonar al Alias Mercado Pago: *INTERFASTSM* (SIN COMISIÓN)\n👉 *Monto exacto para imputación automática: $${totalEs}* (es indispensable transferir con el centavo exacto que figura ahí).\nUna vez transferido, envíanos la foto del comprobante por aquí.\n\n📱 *NUEVO: Gestioná tus servicios desde nuestra App*\nIngresá a tu cuenta para ver facturas, informar pagos y realizar gestiones las 24hs:\n👉 https://interfast-backend-95ww.onrender.com/portal\n\n¡Muchas gracias!`;
     
-    if (!window.confirm('¿Enviar Notificación de Deuda por WhatsApp mediante el Robot?')) return;
-    axios.post('https://interfast-backend-95ww.onrender.com/api/bot/send-custom-message', {
-      phone: phone,
-      message: message
-    }).then(res => alert(res.data.message))
-      .catch(err => alert(err.response?.data?.error || 'Error enviando WhatsApp'));
+    sendCustomWhatsApp(inv.client.phone, '¿Enviar Notificación de Deuda por WhatsApp mediante el Robot?', message);
   };
 
   const warningWhatsApp = (inv) => {
-    if (!inv.client.phone) {
+    if (!inv.client?.phone) {
       alert('Este cliente no tiene teléfono registrado.');
       return;
     }
-    const phone = inv.client.phone.replace(/\D/g, '');
     const centavos = String(((inv.clientId || (inv.client && inv.client.id) || inv.id || 1) % 99) + 1).padStart(2, '0');
     const totalEs = `${Math.floor(inv.totalAmount)},${centavos}`;
     const dueDateStr = inv.dueDate1 ? new Date(inv.dueDate1).toLocaleDateString('es-AR') : (inv.dueDate ? new Date(inv.dueDate).toLocaleDateString('es-AR') : `10/${String(inv.month).padStart(2, '0')}/${inv.year}`);
     const pdfUrl = `https://interfast-backend-95ww.onrender.com/api/bot/factura-pdf?invoiceId=${inv.id}`;
     const message = `Hola ${inv.client.name}! ⚠️\n\nTe contactamos desde administración. A la fecha no registramos el pago de tu factura de Internet:\n📅 *Período:* ${inv.month}/${inv.year}\n⏰ *Venció el:* ${dueDateStr}\n💰 *Saldo Adeudado:* *$${totalEs}*\n\nPor este motivo, te enviamos este AVISO DE CORTE.\n\n📥 *Podés descargar tu factura con los 4 vencimientos en PDF aquí:* \n${pdfUrl}\n\n🚀 *MÉTODO RECOMENDADO PARA REGULARIZAR AL INSTANTE:*\nPodés transferir al Alias Mercado Pago: *interfastsm*\n👉 *Monto exacto para imputación automática: $${totalEs}* (respeta los centavos para acreditar en segundos).\nEnvíanos la captura del comprobante por aquí para evitar la suspensión del servicio.\n\n📱 *NUEVO: Gestioná tus servicios desde nuestra App*\nIngresá a tu cuenta para ver facturas, pagar con tarjeta o sumarte al débito automático:\n👉 https://interfast-backend-95ww.onrender.com/portal\n\n⚠️ *Si ya realizaste tu pago o transferencia en las últimas horas, por favor desestima este mensaje.*\n\n¡Muchas gracias!`;
     
-    if (!window.confirm('¿Enviar Aviso de Corte por WhatsApp mediante el Robot?')) return;
-    axios.post('https://interfast-backend-95ww.onrender.com/api/bot/send-custom-message', {
-      phone: phone,
-      message: message
-    }).then(res => alert(res.data.message))
-      .catch(err => alert(err.response?.data?.error || 'Error enviando WhatsApp'));
+    sendCustomWhatsApp(inv.client.phone, '¿Enviar Aviso de Corte por WhatsApp mediante el Robot?', message);
   };
 
   const mercadoPagoWhatsApp = (inv) => {
-    if (!inv.client.phone) {
+    if (!inv.client?.phone) {
       alert('Este cliente no tiene teléfono registrado.');
       return;
     }
-    const phone = inv.client.phone.replace(/\D/g, '');
-    
     const { activeV, activeAmount } = getInvoiceActiveVencimiento(inv);
     const centsVal = getCentsVal(inv);
     const totalConCentavos = parseFloat(activeAmount) + centsVal;
@@ -479,12 +483,7 @@ const getInvoiceActiveVencimiento = (inv, checkDate = new Date()) => {
     
     const message = `Hola ${inv.client.name}! 👋🏻\n\nTe compartimos el *Link de Pago* para que puedas abonar tu factura de Internet de forma rápida y segura a través de Mercado Pago.\n\n📅 *Período:* ${String(inv.month).padStart(2,'0')}/${inv.year}\n💰 *Total a abonar hoy:* *$${totalEs}*\n\n💳 *Aboná desde aquí:*\n${mpLink}\n\n⚠️ *Importante:* Al pagar a través de este link, la acreditación es inmediata.\n\n¡Muchas gracias!`;
     
-    if (!window.confirm('¿Enviar Link de MercadoPago por WhatsApp mediante el Robot?')) return;
-    axios.post('https://interfast-backend-95ww.onrender.com/api/bot/send-custom-message', {
-      phone: phone,
-      message: message
-    }).then(res => alert(res.data.message))
-      .catch(err => alert(err.response?.data?.error || 'Error enviando WhatsApp'));
+    sendCustomWhatsApp(inv.client.phone, '¿Enviar Link de MercadoPago por WhatsApp mediante el Robot?', message);
   };
 
   const debitoWhatsApp = (inv) => {
@@ -492,14 +491,15 @@ const getInvoiceActiveVencimiento = (inv, checkDate = new Date()) => {
       alert('Este cliente no tiene teléfono registrado.');
       return;
     }
-    if (!window.confirm(`¿Enviar Link de Suscripción a Pago Automático de MercadoPago por WhatsApp a ${inv.client.name}?`)) return;
-    const phone = inv.client.phone.replace(/\D/g, '');
     const debitoLink = `https://interfast-backend-95ww.onrender.com/api/invoices/${inv.id}/mercadopago/debito`;
     const baseEs = Number(inv.originalAmount || inv.priceV1 || 23990).toLocaleString('es-AR', { minimumFractionDigits: 2 });
     const message = `Hola ${inv.client.name}! 👋🏻\n\nTe compartimos el enlace de *Adhesión al Pago Automático de Mercado Pago* para tu servicio de Internet Interfast:\n\n💳 *Suscribite desde aquí:*\n${debitoLink}\n\n💰 *Abono mensual base:* $${baseEs}\n\n✅ Al adherirte con tu tarjeta o cuenta de Mercado Pago, tu cuota mensual se debitará automáticamente sin recargos ni gestiones manuales.\n\n¡Muchas gracias!`;
-    axios.post('https://interfast-backend-95ww.onrender.com/api/bot/send-custom-message', { phone, message })
-      .then(res => alert(res.data.message || 'Suscripción enviada por WhatsApp'))
-      .catch(err => alert(err.response?.data?.error || 'Error enviando WhatsApp'));
+    sendCustomWhatsApp(
+      inv.client.phone,
+      `¿Enviar Link de Suscripción a Pago Automático de MercadoPago por WhatsApp a ${inv.client.name}?`,
+      message,
+      'Suscripción enviada por WhatsApp'
+    );
   };
 
   const generatePDF = (inv) => {

@@ -332,6 +332,9 @@ function formatArgentineJid(phone) {
     return cleaned + '@lid'; // PROHIBIDO agregar 549 o @s.whatsapp.net
   }
 
+  // Quitar ceros iniciales de discado nacional (ej. 011..., 0261...)
+  cleaned = cleaned.replace(/^0+/, '');
+
   // 3. Lógica normal para números argentinos reales
   if (cleaned.startsWith('54') && !cleaned.startsWith('549')) {
     cleaned = '549' + cleaned.substring(2);
@@ -5886,18 +5889,42 @@ app.post('/api/bot/send-custom-message', async (req, res) => {
     if (!phone || !message) {
       return res.status(400).json({ error: 'Faltan parámetros phone o message.' });
     }
-    const phoneClean = phone.replace(/\D/g, '');
-    const targetPhone = phoneClean.startsWith('54') ? `${phoneClean}@s.whatsapp.net` : `549${phoneClean}@s.whatsapp.net`;
-
-    if (waSocket && waStatus === 'CONNECTED') {
-      await waSocket.sendMessage(targetPhone, { text: message });
-      res.json({ message: 'Mensaje enviado por WhatsApp (Robot).' });
-    } else {
-      res.status(400).json({ error: 'El Robot de WhatsApp no está conectado.' });
+    const phoneClean = String(phone).replace(/\D/g, '');
+    if (phoneClean.length < 8) {
+      return res.status(400).json({ error: `Teléfono inválido o incompleto: "${phone}".` });
     }
+
+    const socket = getSocket();
+    if (!socket || waStatus !== 'CONNECTED') {
+      return res.status(400).json({ error: `El Robot de WhatsApp no está conectado (estado actual: ${waStatus}).` });
+    }
+
+    const targetPhone = formatArgentineJid(phoneClean);
+    await socket.sendMessage(targetPhone, { text: message });
+
+    try {
+      const client = await prisma.client.findFirst({
+        where: { phone: { contains: phoneClean.slice(-8) } },
+        select: { name: true }
+      });
+      await prisma.whatsAppMessage.create({
+        data: {
+          phone: targetPhone.split('@')[0],
+          name: client ? client.name : null,
+          text: message,
+          isFromMe: true,
+          isRead: true,
+          timestamp: new Date()
+        }
+      });
+    } catch (dbErr) {
+      console.error('Error guardando custom message en BD:', dbErr.message);
+    }
+
+    res.json({ message: 'Mensaje enviado por WhatsApp (Robot).' });
   } catch (error) {
     console.error('Error enviando custom message:', error);
-    res.status(500).json({ error: 'Hubo un error al enviar el WhatsApp.' });
+    res.status(500).json({ error: `Error al enviar WhatsApp: ${error.message || 'Error desconocido'}` });
   }
 });
 
